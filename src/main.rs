@@ -126,24 +126,63 @@ fn build_crypto(token: &str) -> Result<Option<Arc<FrameCrypto>>, String> {
     }
 }
 
-fn resolve_addr(flag: &str, addr: &str) -> Result<std::net::SocketAddr, String> {
-    use std::net::ToSocketAddrs;
-    addr.to_socket_addrs()
-        .map_err(|e| format!("invalid {} '{}': {}", flag, addr, e))?
-        .next()
-        .ok_or_else(|| format!("{} '{}' resolved to no addresses", flag, addr))
+/// Every address a `HOST:PORT` stands for, tried in order until one answers.
+/// `localhost` is both loopbacks: resolvers differ on which one they return
+/// (macOS gives `::1` alone), while a local app may listen on either.
+#[derive(Clone, Debug, PartialEq)]
+struct Endpoint {
+    spec: String,
+    addrs: Vec<std::net::SocketAddr>,
 }
 
-fn resolve_target(target: &str) -> Result<std::net::SocketAddr, String> {
+impl Endpoint {
+    fn port(&self) -> u16 {
+        self.addrs[0].port()
+    }
+
+    fn connect(&self, timeout: Duration) -> std::io::Result<TcpStream> {
+        let mut last = None;
+        for addr in &self.addrs {
+            match TcpStream::connect_timeout(addr, timeout) {
+                Ok(s) => return Ok(s),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no addresses")))
+    }
+}
+
+impl std::fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.spec)
+    }
+}
+
+fn loopbacks(port: u16) -> Vec<std::net::SocketAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port)), SocketAddr::from((Ipv6Addr::LOCALHOST, port))]
+}
+
+fn resolve_addr(flag: &str, addr: &str) -> Result<Endpoint, String> {
+    use std::net::ToSocketAddrs;
+    let resolved: Vec<_> = addr.to_socket_addrs()
+        .map_err(|e| format!("invalid {} '{}': {}", flag, addr, e))?
+        .collect();
+    let first = resolved.first().ok_or_else(|| format!("{} '{}' resolved to no addresses", flag, addr))?;
+    let addrs = if extract_host(addr).eq_ignore_ascii_case("localhost") { loopbacks(first.port()) } else { resolved };
+    Ok(Endpoint { spec: addr.to_string(), addrs })
+}
+
+fn resolve_target(target: &str) -> Result<Endpoint, String> {
     resolve_addr("--target", target)
 }
 
 /// A local service a route key stands for. `raw` routes carry whole
 /// connections (the gateway's `tunnel_h2` hosts) — h2c/gRPC bytes piped both
 /// ways with no HTTP read in between.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Local {
-    addr: std::net::SocketAddr,
+    addr: Endpoint,
     raw: bool,
 }
 
@@ -174,11 +213,11 @@ fn parse_route(spec: &str) -> Result<(String, Local), String> {
 fn route_target(args: &Args, key: &[u8]) -> Result<Local, String> {
     let key = String::from_utf8_lossy(key);
     if key.is_empty() || args.routes.is_empty() {
-        return Ok(Local { addr: args.target, raw: false });
+        return Ok(Local { addr: args.target.clone(), raw: false });
     }
     args.routes
         .get(key.as_ref())
-        .copied()
+        .cloned()
         .ok_or_else(|| format!("no local service for route '{}' — start the client with --route {}=HOST:PORT", key, key))
 }
 
@@ -263,7 +302,7 @@ fn main() {
 
     // Health check thread
     if let Some(ref health_path) = args.health_path {
-        let target = args.target;
+        let target = args.target.clone();
         let path = health_path.clone();
         let interval = args.health_interval;
         let restart_cmd = args.restart_cmd.clone();
@@ -276,7 +315,7 @@ fn main() {
                 if !run.load(Ordering::Relaxed) { break; }
                 std::thread::sleep(Duration::from_secs(interval));
 
-                let ok = check_backend_health(target, &path);
+                let ok = check_backend_health(&target, &path);
                 if ok {
                     if !healthy.load(Ordering::Relaxed) {
                         vlog!("[health] backend recovered");
@@ -341,9 +380,9 @@ fn next_backoff(current: u64, error: &str, since_start: Duration) -> u64 {
     (current * 2).min(RECONNECT_MAX_MS)
 }
 
-fn check_backend_health(target: std::net::SocketAddr, path: &str) -> bool {
+fn check_backend_health(target: &Endpoint, path: &str) -> bool {
     use std::io::{Read, Write};
-    let mut stream = match TcpStream::connect_timeout(&target, Duration::from_secs(3)) {
+    let mut stream = match target.connect(Duration::from_secs(3)) {
         Ok(s) => s,
         Err(_) => return false,
     };
@@ -361,10 +400,9 @@ fn check_backend_health(target: std::net::SocketAddr, path: &str) -> bool {
 }
 
 fn run_tunnel(args: &Args, running: &AtomicBool) -> Result<(), String> {
-    let tcp = TcpStream::connect_timeout(
-        &resolve_addr("--server", &args.server)?,
-        Duration::from_secs(10),
-    ).map_err(|e| format!("connect: {}", e))?;
+    let tcp = resolve_addr("--server", &args.server)?
+        .connect(Duration::from_secs(10))
+        .map_err(|e| format!("connect: {}", e))?;
     tcp.set_nodelay(true).ok();
     enable_keepalive(&tcp);
 
@@ -692,7 +730,7 @@ fn handle_frame(
     match frame_type {
         FRAME_OPEN => {
             let state = match route_target(args, payload) {
-                Ok(local) => match TcpStream::connect_timeout(&local.addr, Duration::from_secs(args.timeout)) {
+                Ok(local) => match local.addr.connect(Duration::from_secs(args.timeout)) {
                     Ok(s) => {
                         s.set_nodelay(true).ok();
                         let r = s.try_clone().ok();
@@ -975,7 +1013,7 @@ struct Args {
     server: String,
     name: String,
     token: String,
-    target: std::net::SocketAddr,
+    target: Endpoint,
     routes: HashMap<String, Local>,
     tls: bool,
     insecure: bool,
@@ -1132,6 +1170,33 @@ mod tests {
     fn target_hostname_resolved_not_rewritten() {
         assert!(resolve_target("127.0.0.1:3000").is_ok());
         assert!(resolve_target("localhost:3000").is_ok());
+    }
+
+    #[test]
+    fn localhost_is_both_loopbacks_v4_first() {
+        let t = resolve_target("localhost:3000").unwrap();
+        assert_eq!(t.addrs, loopbacks(3000));
+        assert_eq!(t.to_string(), "localhost:3000");
+        assert_eq!(resolve_target("LocalHost:1").unwrap().addrs, loopbacks(1));
+        assert_eq!(resolve_target("127.0.0.1:3000").unwrap().addrs.len(), 1);
+    }
+
+    #[test]
+    fn a_refused_loopback_falls_through_to_the_one_listening() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut addrs = loopbacks(port);
+        addrs.reverse();
+        let ep = Endpoint { spec: format!("localhost:{port}"), addrs };
+        let s = ep.connect(Duration::from_secs(1)).unwrap();
+        assert!(s.peer_addr().unwrap().is_ipv4());
+    }
+
+    #[test]
+    fn nothing_listening_reports_the_last_error() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let ep = Endpoint { spec: format!("localhost:{port}"), addrs: vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))] };
+        assert!(ep.connect(Duration::from_secs(1)).is_err());
     }
 
     #[test]
